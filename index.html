@@ -20,6 +20,7 @@
   input::-webkit-outer-spin-button, input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
   .fb { height:24px; margin-top:24px; font-size:15px; }
   .error { padding:8px 0; font-size:14px; color:var(--no); }
+  .done { max-width:320px; font-size:22px; font-weight:300; line-height:1.5; text-align:center; }
   .account { position:fixed; bottom:24px; display:flex; gap:24px; }
   button { font:inherit; font-size:14px; color:var(--fg); background:none; border:0; padding:8px 4px; cursor:pointer; }
   button:hover { text-decoration:underline; text-underline-offset:4px; }
@@ -44,15 +45,17 @@
 </head>
 <body>
 <main id="practice" hidden>
-<div class="score"><span id="score">0 / 0</span> &nbsp;·&nbsp; streak <span id="streak">0</span></div>
+<div class="score"><span id="score">0 / 0</span> &nbsp;·&nbsp; streak <span id="streak">0</span><span id="left"></span></div>
 <div class="q" id="q"></div>
 <form id="form">
   <input id="ans" type="number" inputmode="numeric" autocomplete="off" aria-label="Your answer">
 </form>
+<div class="done" id="done" hidden></div>
 <div class="fb" id="fb" role="status"></div>
 
 <div class="account">
   <span class="error" id="saveError" role="alert" hidden>Not saved</span>
+  <button id="switchMode">Flashcards</button>
   <button id="openProgress">Progress</button>
   <button id="signOut">Sign out</button>
 </div>
@@ -82,9 +85,16 @@ const SUPABASE_URL = 'https://afgkakksrzydarwaimmq.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_Spy2q09nEVw3e8Byk7xC5Q_0IOpxmX-';
 const OPS = ['+', '−', '×', '÷'];
 
+const MINUTE = 60 * 1000, DAY = 24 * 60 * MINUTE;
+const WAIT_DAYS = [1, 3, 7, 14, 30, 60, 120, 240, 365]; // wait after each step; the last one repeats
+const RETRY_WAIT = 5 * MINUTE;
+const FAST_MS = 3000;
+const NEW_PER_DAY = 10;
+
 const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = id => document.getElementById(id);
 let current, correct = 0, total = 0, streak = 0, locked = false, user = null;
+let mode = 'practice', cards = [], startedAt = 0;
 
 function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -100,38 +110,157 @@ function makeQuestion() {
   return { a, op, b, answer };
 }
 
+function allCards() {
+  const list = [];
+  for (let x = 2; x <= 12; x++) {
+    for (let y = 2; y <= 12; y++) {
+      list.push({ op: '×', a: x, b: y, answer: x * y }, { op: '÷', a: x * y, b: y, answer: x });
+    }
+  }
+  return list;
+}
+
+const cardKey = c => `${c.a}${c.op}${c.b}`;
+
+async function loadCards() {
+  const { data, error } = await db.from('cards').select('op, a, b, step, due_at, created_at');
+  if (error) throw error;
+  const seen = new Map(data.map(row => [cardKey(row), row]));
+  cards = allCards().map(card => {
+    const row = seen.get(cardKey(card));
+    return row
+      ? { ...card, step: row.step, due: Date.parse(row.due_at), createdAt: Date.parse(row.created_at) }
+      : { ...card, step: 0, due: null, createdAt: null };
+  });
+}
+
+function cardsLeft(now) {
+  const due = cards.filter(c => c.due !== null && c.due <= now);
+  const newToday = cards.filter(c => c.createdAt !== null && c.createdAt >= new Date(now).setHours(0, 0, 0, 0)).length;
+  const unseen = cards.filter(c => c.due === null);
+  // Missed cards come back early when nothing else is left
+  const retry = cards.filter(c => c.due > now && c.due <= now + RETRY_WAIT);
+  return { due, unseen, newCount: Math.min(unseen.length, Math.max(0, NEW_PER_DAY - newToday)), retry };
+}
+
+function pickCard(now) {
+  const { due, unseen, newCount, retry } = cardsLeft(now);
+  const pool = due.length ? due : newCount ? unseen : retry;
+  return pool.length ? pool[randInt(0, pool.length - 1)] : null;
+}
+
+function schedule(step, isCorrect, ms) {
+  if (!isCorrect) return { step: Math.max(0, step - 2), wait: RETRY_WAIT };
+  const newStep = ms <= FAST_MS ? step + 1 : Math.max(1, step);
+  return { step: newStep, wait: WAIT_DAYS[Math.min(newStep, WAIT_DAYS.length) - 1] * DAY };
+}
+
+function reviewCard(card, isCorrect, ms) {
+  const now = Date.now();
+  const { step, wait } = schedule(card.step, isCorrect, ms);
+  card.step = step;
+  card.due = now + wait;
+  card.createdAt ??= now;
+  return wait;
+}
+
+function waitText(wait) {
+  if (wait < 60 * MINUTE) return `${Math.max(1, Math.round(wait / MINUTE))} min`;
+  if (wait < 23.5 * 60 * MINUTE) return `${Math.round(wait / MINUTE / 60)} h`;
+  const days = Math.round(wait / DAY);
+  return days === 1 ? '1 day' : `${days} days`;
+}
+
+function startTimer() {
+  startedAt = performance.now();
+}
+
 function render(q) {
-  $('q').textContent = `${q.a} ${q.op} ${q.b}`;
+  $('q').hidden = $('form').hidden = !q;
+  $('done').hidden = !!q;
   $('fb').textContent = '';
   $('ans').value = '';
-  $('ans').focus();
   locked = false;
+  if (!q) return;
+  $('q').textContent = `${q.a} ${q.op} ${q.b}`;
+  $('ans').focus();
+  startTimer();
+}
+
+function renderLeft(now) {
+  const { due, newCount, retry } = cardsLeft(now);
+  $('left').textContent = mode === 'flashcards' ? ` · ${due.length + newCount + retry.length} left` : '';
 }
 
 function check(value) {
   if (locked || value === '') return;
   locked = true;
-  const right = Number(value) === current.answer;
+  const ms = Math.round(performance.now() - startedAt);
+  const c = current;
+  const right = Number(value) === c.answer;
   total++;
   if (right) { correct++; streak++; } else { streak = 0; }
   $('score').textContent = `${correct} / ${total}`;
   $('streak').textContent = streak;
-  const c = current;
+  const saves = [saveAnswer(c, Number(value), right, ms)];
+  let text = right ? `Correct · ${(ms / 1000).toFixed(1)} s` : `${c.a} ${c.op} ${c.b} = ${c.answer}`;
+  if (mode === 'flashcards') {
+    text += ` · again in ${waitText(reviewCard(c, right, ms))}`;
+    saves.push(saveCard(c));
+  }
+  showSaveResult(saves);
   $('fb').style.color = right ? 'var(--yes)' : 'var(--no)';
-  $('fb').textContent = right ? 'Correct' : `${c.a} ${c.op} ${c.b} = ${c.answer}`;
-  saveAnswer(c, Number(value), right);
-  setTimeout(next, right ? 700 : 1600);
+  $('fb').textContent = text;
+  setTimeout(() => { if (current === c) next(); }, !right ? 2000 : mode === 'flashcards' ? 1200 : 700);
 }
 
 function next() {
-  current = makeQuestion();
+  if (mode === 'practice') {
+    current = makeQuestion();
+  } else {
+    const now = Date.now();
+    current = pickCard(now);
+    if (!current) $('done').textContent = `Done for now. Next card in ${waitText(Math.min(...cards.map(c => c.due ?? Infinity)) - now)}.`;
+  }
+  renderLeft(Date.now());
   render(current);
 }
 
-async function saveAnswer(q, given, isCorrect) {
-  const { error } = await db.from('answers').insert({ op: q.op, a: q.a, b: q.b, given, is_correct: isCorrect });
-  $('saveError').hidden = !error;
-  if (error) console.error('Could not save answer:', error);
+async function switchMode() {
+  $('switchMode').disabled = true;
+  try {
+    if (mode === 'practice') await loadCards();
+    mode = mode === 'practice' ? 'flashcards' : 'practice';
+    $('switchMode').textContent = mode === 'practice' ? 'Flashcards' : 'Practice';
+    next();
+  } catch (error) {
+    $('fb').style.color = 'var(--no)';
+    $('fb').textContent = `Could not load flashcards: ${error.message}`;
+  } finally {
+    $('switchMode').disabled = false;
+  }
+}
+
+async function saveAnswer(q, given, isCorrect, ms) {
+  const { error } = await db.from('answers').insert({ op: q.op, a: q.a, b: q.b, given, is_correct: isCorrect, ms });
+  if (error) throw error;
+}
+
+async function saveCard(card) {
+  const { error } = await db.from('cards').upsert({
+    user_id: user.id, op: card.op, a: card.a, b: card.b, step: card.step, due_at: new Date(card.due).toISOString(),
+  });
+  if (error) throw error;
+}
+
+async function showSaveResult(saves) {
+  try {
+    await Promise.all(saves);
+    $('saveError').hidden = true;
+  } catch (error) {
+    $('saveError').hidden = false;
+    console.error('Could not save:', error);
+  }
 }
 
 async function signIn(email, password) {
@@ -158,7 +287,7 @@ async function submitLogin() {
 }
 
 async function loadProgress() {
-  const { data, error } = await db.from('progress').select('day, op, total, correct').order('day', { ascending: false });
+  const { data, error } = await db.from('progress').select('day, op, total, correct, timed, ms_total').order('day', { ascending: false });
   if (error) throw error;
   return data;
 }
@@ -166,12 +295,15 @@ async function loadProgress() {
 function sum(rows) {
   const total = rows.reduce((n, r) => n + r.total, 0);
   const right = rows.reduce((n, r) => n + r.correct, 0);
-  return { total, right, percent: total ? `${Math.round(right / total * 100)}%` : '–' };
+  const timed = rows.reduce((n, r) => n + r.timed, 0);
+  const ms = rows.reduce((n, r) => n + r.ms_total, 0);
+  const speed = timed ? `${(ms / timed / 1000).toFixed(1)} s` : '–';
+  return { total, right, speed, percent: total ? `${Math.round(right / total * 100)}%` : '–' };
 }
 
 function progressTable(entries) {
   return `<table>${entries.map(([name, s]) =>
-    `<tr><th scope="row">${name}</th><td>${s.right} / ${s.total}</td><td>${s.percent}</td></tr>`).join('')}</table>`;
+    `<tr><th scope="row">${name}</th><td>${s.right} / ${s.total}</td><td>${s.percent}</td><td>${s.speed}</td></tr>`).join('')}</table>`;
 }
 
 function renderProgress(rows) {
@@ -197,7 +329,11 @@ function setUser(newUser) {
   user = newUser;
   $('practice').hidden = !user;
   $('loginForm').hidden = !!user;
-  if (justSignedIn) next();
+  if (justSignedIn) {
+    mode = 'practice';
+    $('switchMode').textContent = 'Flashcards';
+    next();
+  }
 }
 
 $('form').onsubmit = e => { e.preventDefault(); check($('ans').value); };
@@ -205,7 +341,9 @@ $('loginForm').onsubmit = e => { e.preventDefault(); submitLogin(); };
 $('openProgress').onclick = openProgress;
 $('closeProgress').onclick = () => $('progressDialog').close();
 $('signOut').onclick = signOut;
-$('progressDialog').onclose = () => $('ans').focus();
+$('progressDialog').onclose = () => { $('ans').focus(); startTimer(); };
+document.addEventListener('visibilitychange', () => { if (!document.hidden) startTimer(); });
+$('switchMode').onclick = switchMode;
 db.auth.onAuthStateChange((event, session) => setUser(session?.user ?? null));
 </script>
 </body>
