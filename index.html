@@ -12,6 +12,12 @@
   body { margin:0; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center;
          background:var(--bg); color:var(--fg); font-family:system-ui,sans-serif; padding:16px; }
   .score { position:fixed; top:24px; font-size:13px; letter-spacing:.08em; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .bar { position:fixed; top:52px; width:min(240px,80vw); height:4px; appearance:none; border:0; background:var(--line); }
+  .bar::-webkit-progress-bar { background:var(--line); }
+  .bar::-webkit-progress-value { background:var(--fg); transition:width .3s; }
+  .bar::-moz-progress-bar { background:var(--fg); }
+  .bar.full::-webkit-progress-value { background:var(--yes); }
+  .bar.full::-moz-progress-bar { background:var(--yes); }
   .q { font-size:clamp(44px,11vw,88px); font-weight:300; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
   input { margin-top:32px; width:min(240px,80vw); font:inherit; font-size:40px; font-weight:300; text-align:center;
           color:var(--fg); background:transparent; border:0; border-bottom:1px solid var(--line); padding:8px 0;
@@ -47,6 +53,7 @@
 <body>
 <main id="practice" hidden>
 <div class="score" id="score"></div>
+<progress class="bar" id="bar" value="0" aria-label="Daily goal"></progress>
 <div class="q" id="q"></div>
 <form id="form">
   <input id="ans" type="number" inputmode="numeric" autocomplete="off" aria-label="Your answer">
@@ -203,6 +210,9 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
 function renderScore() {
   $('score').textContent = `${dayTotals.get(today) ?? 0} / ${DAILY_GOAL} today · ${plural(currentStreak(), 'day')} in a row`;
+  $('bar').max = DAILY_GOAL;
+  $('bar').value = dayTotals.get(today) ?? 0;
+  $('bar').classList.toggle('full', goalReached(today));
 }
 
 function render(q) {
