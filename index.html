@@ -129,6 +129,7 @@ function allCards() {
   return list;
 }
 
+const startOfDay = time => new Date(time).setHours(0, 0, 0, 0);
 const cardKey = c => `${c.a}${c.op}${c.b}`;
 
 async function loadCards() {
@@ -138,14 +139,14 @@ async function loadCards() {
   cards = allCards().map(card => {
     const row = seen.get(cardKey(card));
     return row
-      ? { ...card, step: row.step, due: Date.parse(row.due_at), createdAt: Date.parse(row.created_at) }
+      ? { ...card, step: row.step, due: startOfDay(Date.parse(row.due_at)), createdAt: Date.parse(row.created_at) }
       : { ...card, step: 0, due: null, createdAt: null };
   });
 }
 
 function cardsLeft(now) {
   const due = cards.filter(c => c.due !== null && c.due <= now);
-  const newToday = cards.filter(c => c.createdAt !== null && c.createdAt >= new Date(now).setHours(0, 0, 0, 0)).length;
+  const newToday = cards.filter(c => c.createdAt !== null && c.createdAt >= startOfDay(now)).length;
   const unseen = cards.filter(c => c.due === null);
   // Missed cards come back early when nothing else is left
   const retry = cards.filter(c => c.due > now && c.due <= now + RETRY_WAIT);
@@ -168,7 +169,8 @@ function reviewCard(card, isCorrect, ms) {
   const now = Date.now();
   const { step, wait } = schedule(card.step, isCorrect, ms);
   card.step = step;
-  card.due = now + wait;
+  // Cards are ready from midnight on the day they are due
+  card.due = wait >= DAY ? startOfDay(now + wait) : now + wait;
   card.createdAt ??= now;
   return wait;
 }
