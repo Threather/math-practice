@@ -19,6 +19,24 @@
   input:focus { border-bottom-color:var(--fg); }
   input::-webkit-outer-spin-button, input::-webkit-inner-spin-button { -webkit-appearance:none; margin:0; }
   .fb { height:24px; margin-top:24px; font-size:15px; }
+  .error { padding:8px 0; font-size:14px; color:var(--no); }
+  .account { position:fixed; bottom:24px; display:flex; gap:24px; }
+  button { font:inherit; font-size:14px; color:var(--fg); background:none; border:0; padding:8px 4px; cursor:pointer; }
+  button:hover { text-decoration:underline; text-underline-offset:4px; }
+  button:focus-visible { outline:1px solid var(--fg); outline-offset:2px; }
+  button:disabled { opacity:.4; cursor:default; }
+  dialog { width:min(360px,calc(100vw - 32px)); padding:32px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  dialog::backdrop { background:rgba(0,0,0,.4); }
+  dialog h2 { margin:0 0 16px; font-size:22px; font-weight:400; }
+  dialog label { display:block; margin-top:16px; font-size:13px; }
+  dialog input { width:100%; margin-top:0; font-size:18px; text-align:left; }
+  .msg { min-height:20px; margin:16px 0 8px; font-size:14px; }
+  .row { display:flex; justify-content:space-between; gap:16px; }
+  table { width:100%; border-collapse:collapse; font-size:15px; font-variant-numeric:tabular-nums; }
+  th { font-weight:400; text-align:left; }
+  td { text-align:right; }
+  th, td { padding:6px 0; border-bottom:1px solid var(--line); }
+  h3 { margin:24px 0 4px; font-size:13px; font-weight:400; }
 </style>
 </head>
 <body>
@@ -27,17 +45,55 @@
 <form id="form">
   <input id="ans" type="number" inputmode="numeric" autocomplete="off" autofocus>
 </form>
-<div class="fb" id="fb"></div>
+<div class="fb" id="fb" role="status"></div>
+
+<div class="account">
+  <span class="error" id="saveError" role="alert" hidden>Not saved</span>
+  <button id="openLogin" hidden>Sign in</button>
+  <button id="openProgress" hidden>Progress</button>
+  <button id="signOut" hidden>Sign out</button>
+</div>
+
+<dialog id="loginDialog" aria-labelledby="loginTitle">
+  <h2 id="loginTitle">Save your progress</h2>
+  <form id="loginForm">
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="email" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" minlength="6" required>
+    <div class="msg" id="loginMsg" role="status"></div>
+    <div class="row">
+      <button value="signIn">Sign in</button>
+      <button value="signUp">Create account</button>
+      <button type="button" id="closeLogin">Close</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="progressDialog" aria-labelledby="progressTitle">
+  <h2 id="progressTitle">Progress</h2>
+  <div id="progressBody"></div>
+  <div class="msg"></div>
+  <button id="closeProgress">Close</button>
+</dialog>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
 <script>
+// The publishable key is meant to be public; supabase/setup.sql limits each user to their own rows
+const SUPABASE_URL = 'YOUR_PROJECT_URL';
+const SUPABASE_KEY = 'YOUR_PUBLISHABLE_KEY';
+const OPS = ['+', '−', '×', '÷'];
+
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = id => document.getElementById(id);
-let current, correct = 0, total = 0, streak = 0, locked = false;
+let current, correct = 0, total = 0, streak = 0, locked = false, user = null;
 
 function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
 function makeQuestion() {
-  const op = ['+', '−', '×', '÷'][randInt(0, 3)];
+  const op = OPS[randInt(0, 3)];
   let a, b, answer;
   if (op === '+') { a = randInt(1, 100); b = randInt(1, 100); answer = a + b; }
   if (op === '−') { a = randInt(1, 100); b = randInt(1, a); answer = a - b; }
@@ -65,6 +121,7 @@ function check(value) {
   const c = current;
   $('fb').style.color = right ? 'var(--yes)' : 'var(--no)';
   $('fb').textContent = right ? 'Correct' : `${c.a} ${c.op} ${c.b} = ${c.answer}`;
+  if (user) saveAnswer(c, Number(value), right);
   setTimeout(next, right ? 700 : 1600);
 }
 
@@ -73,7 +130,97 @@ function next() {
   render(current);
 }
 
+async function saveAnswer(q, given, isCorrect) {
+  const { error } = await db.from('answers').insert({ op: q.op, a: q.a, b: q.b, given, is_correct: isCorrect });
+  $('saveError').hidden = !error;
+  if (error) console.error('Could not save answer:', error);
+}
+
+async function signIn(email, password) {
+  const { error } = await db.auth.signInWithPassword({ email, password });
+  if (error) throw error;
+  $('loginDialog').close();
+}
+
+async function signUp(email, password) {
+  const { data, error } = await db.auth.signUp({
+    email, password, options: { emailRedirectTo: location.origin + location.pathname },
+  });
+  if (error) throw error;
+  if (data.session) $('loginDialog').close();
+  else $('loginMsg').textContent = 'Check your email and open the link to finish.';
+}
+
+async function signOut() {
+  const { error } = await db.auth.signOut({ scope: 'local' });
+  if (error) throw error;
+}
+
+async function submitLogin(action) {
+  const buttons = $('loginForm').querySelectorAll('button');
+  buttons.forEach(b => b.disabled = true);
+  $('loginMsg').textContent = '';
+  try {
+    await action($('email').value, $('password').value);
+    $('password').value = '';
+  } catch (error) {
+    $('loginMsg').textContent = error.message;
+  } finally {
+    buttons.forEach(b => b.disabled = false);
+  }
+}
+
+async function loadProgress() {
+  const { data, error } = await db.from('progress').select('day, op, total, correct').order('day', { ascending: false });
+  if (error) throw error;
+  return data;
+}
+
+function sum(rows) {
+  const total = rows.reduce((n, r) => n + r.total, 0);
+  const right = rows.reduce((n, r) => n + r.correct, 0);
+  return { total, right, percent: total ? `${Math.round(right / total * 100)}%` : '–' };
+}
+
+function progressTable(entries) {
+  return `<table>${entries.map(([name, s]) =>
+    `<tr><th scope="row">${name}</th><td>${s.right} / ${s.total}</td><td>${s.percent}</td></tr>`).join('')}</table>`;
+}
+
+function renderProgress(rows) {
+  if (!rows.length) return 'No saved answers yet.';
+  const days = [...new Set(rows.map(r => r.day))];
+  return progressTable([['All', sum(rows)], ...OPS.map(op => [op, sum(rows.filter(r => r.op === op))])])
+    + `<h3>Days practiced: ${days.length} (latest 7 shown)</h3>`
+    + progressTable(days.slice(0, 7).map(day => [day, sum(rows.filter(r => r.day === day))]));
+}
+
+async function openProgress() {
+  $('progressBody').textContent = 'Loading…';
+  $('progressDialog').showModal();
+  try {
+    $('progressBody').innerHTML = renderProgress(await loadProgress());
+  } catch (error) {
+    $('progressBody').textContent = `Could not load progress: ${error.message}`;
+  }
+}
+
+function setUser(newUser) {
+  user = newUser;
+  $('openLogin').hidden = !!user;
+  $('openProgress').hidden = $('signOut').hidden = !user;
+  $('saveError').hidden = true;
+}
+
 $('form').onsubmit = e => { e.preventDefault(); check($('ans').value); };
+$('loginForm').onsubmit = e => { e.preventDefault(); submitLogin(e.submitter.value === 'signUp' ? signUp : signIn); };
+$('openLogin').onclick = () => { $('loginMsg').textContent = ''; $('loginDialog').showModal(); };
+$('closeLogin').onclick = () => $('loginDialog').close();
+$('openProgress').onclick = openProgress;
+$('closeProgress').onclick = () => $('progressDialog').close();
+$('signOut').onclick = signOut;
+$('loginDialog').onclose = $('progressDialog').onclose = () => $('ans').focus();
+db.auth.onAuthStateChange((event, session) => setUser(session?.user ?? null));
 next();
 </script>
 </body>
