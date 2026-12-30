@@ -27,9 +27,12 @@
   button:disabled { opacity:.4; cursor:default; }
   dialog { width:min(360px,calc(100vw - 32px)); padding:32px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
   dialog::backdrop { background:rgba(0,0,0,.4); }
-  dialog h2 { margin:0 0 16px; font-size:22px; font-weight:400; }
-  dialog label { display:block; margin-top:16px; font-size:13px; }
-  dialog input { width:100%; margin-top:0; font-size:18px; text-align:left; }
+  main { display:flex; flex-direction:column; align-items:center; }
+  [hidden] { display:none !important; }
+  .login { width:min(320px,100%); }
+  h1, dialog h2 { margin:0 0 16px; font-size:22px; font-weight:400; }
+  label { display:block; margin-top:16px; font-size:13px; }
+  .login input { width:100%; margin-top:0; font-size:18px; text-align:left; }
   .msg { min-height:20px; margin:16px 0 8px; font-size:14px; }
   .row { display:flex; justify-content:space-between; gap:16px; }
   table { width:100%; border-collapse:collapse; font-size:15px; font-variant-numeric:tabular-nums; }
@@ -40,35 +43,30 @@
 </style>
 </head>
 <body>
+<main id="practice" hidden>
 <div class="score"><span id="score">0 / 0</span> &nbsp;·&nbsp; streak <span id="streak">0</span></div>
 <div class="q" id="q"></div>
 <form id="form">
-  <input id="ans" type="number" inputmode="numeric" autocomplete="off" autofocus>
+  <input id="ans" type="number" inputmode="numeric" autocomplete="off" aria-label="Your answer">
 </form>
 <div class="fb" id="fb" role="status"></div>
 
 <div class="account">
   <span class="error" id="saveError" role="alert" hidden>Not saved</span>
-  <button id="openLogin" hidden>Sign in</button>
-  <button id="openProgress" hidden>Progress</button>
-  <button id="signOut" hidden>Sign out</button>
+  <button id="openProgress">Progress</button>
+  <button id="signOut">Sign out</button>
 </div>
+</main>
 
-<dialog id="loginDialog" aria-labelledby="loginTitle">
-  <h2 id="loginTitle">Save your progress</h2>
-  <form id="loginForm">
-    <label for="email">Email</label>
-    <input id="email" type="email" autocomplete="email" required>
-    <label for="password">Password</label>
-    <input id="password" type="password" autocomplete="current-password" minlength="6" required>
-    <div class="msg" id="loginMsg" role="status"></div>
-    <div class="row">
-      <button value="signIn">Sign in</button>
-      <button value="signUp">Create account</button>
-      <button type="button" id="closeLogin">Close</button>
-    </div>
-  </form>
-</dialog>
+<form class="login" id="loginForm" hidden>
+  <h1>Math Practice</h1>
+  <label for="email">Email</label>
+  <input id="email" type="email" autocomplete="email" required>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <div class="msg" id="loginMsg" role="status"></div>
+  <button id="signIn">Sign in</button>
+</form>
 
 <dialog id="progressDialog" aria-labelledby="progressTitle">
   <h2 id="progressTitle">Progress</h2>
@@ -121,7 +119,7 @@ function check(value) {
   const c = current;
   $('fb').style.color = right ? 'var(--yes)' : 'var(--no)';
   $('fb').textContent = right ? 'Correct' : `${c.a} ${c.op} ${c.b} = ${c.answer}`;
-  if (user) saveAnswer(c, Number(value), right);
+  saveAnswer(c, Number(value), right);
   setTimeout(next, right ? 700 : 1600);
 }
 
@@ -139,16 +137,6 @@ async function saveAnswer(q, given, isCorrect) {
 async function signIn(email, password) {
   const { error } = await db.auth.signInWithPassword({ email, password });
   if (error) throw error;
-  $('loginDialog').close();
-}
-
-async function signUp(email, password) {
-  const { data, error } = await db.auth.signUp({
-    email, password, options: { emailRedirectTo: location.origin + location.pathname },
-  });
-  if (error) throw error;
-  if (data.session) $('loginDialog').close();
-  else $('loginMsg').textContent = 'Check your email and open the link to finish.';
 }
 
 async function signOut() {
@@ -156,17 +144,16 @@ async function signOut() {
   if (error) throw error;
 }
 
-async function submitLogin(action) {
-  const buttons = $('loginForm').querySelectorAll('button');
-  buttons.forEach(b => b.disabled = true);
+async function submitLogin() {
+  $('signIn').disabled = true;
   $('loginMsg').textContent = '';
   try {
-    await action($('email').value, $('password').value);
+    await signIn($('email').value, $('password').value);
     $('password').value = '';
   } catch (error) {
     $('loginMsg').textContent = error.message;
   } finally {
-    buttons.forEach(b => b.disabled = false);
+    $('signIn').disabled = false;
   }
 }
 
@@ -206,22 +193,20 @@ async function openProgress() {
 }
 
 function setUser(newUser) {
+  const justSignedIn = newUser && !user;
   user = newUser;
-  $('openLogin').hidden = !!user;
-  $('openProgress').hidden = $('signOut').hidden = !user;
-  $('saveError').hidden = true;
+  $('practice').hidden = !user;
+  $('loginForm').hidden = !!user;
+  if (justSignedIn) next();
 }
 
 $('form').onsubmit = e => { e.preventDefault(); check($('ans').value); };
-$('loginForm').onsubmit = e => { e.preventDefault(); submitLogin(e.submitter.value === 'signUp' ? signUp : signIn); };
-$('openLogin').onclick = () => { $('loginMsg').textContent = ''; $('loginDialog').showModal(); };
-$('closeLogin').onclick = () => $('loginDialog').close();
+$('loginForm').onsubmit = e => { e.preventDefault(); submitLogin(); };
 $('openProgress').onclick = openProgress;
 $('closeProgress').onclick = () => $('progressDialog').close();
 $('signOut').onclick = signOut;
-$('loginDialog').onclose = $('progressDialog').onclose = () => $('ans').focus();
+$('progressDialog').onclose = () => $('ans').focus();
 db.auth.onAuthStateChange((event, session) => setUser(session?.user ?? null));
-next();
 </script>
 </body>
 </html>
