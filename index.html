@@ -21,6 +21,7 @@
   .fb { height:24px; margin-top:24px; font-size:15px; }
   .error { padding:8px 0; font-size:14px; color:var(--no); }
   .done { max-width:320px; font-size:22px; font-weight:300; line-height:1.5; text-align:center; }
+  .done button { margin-top:16px; font-size:18px; }
   .account { position:fixed; bottom:24px; display:flex; gap:24px; }
   button { font:inherit; font-size:14px; color:var(--fg); background:none; border:0; padding:8px 4px; cursor:pointer; }
   button:hover { text-decoration:underline; text-underline-offset:4px; }
@@ -45,17 +46,19 @@
 </head>
 <body>
 <main id="practice" hidden>
-<div class="score"><span id="score">0 / 0</span> &nbsp;·&nbsp; streak <span id="streak">0</span><span id="left"></span></div>
+<div class="score" id="score"></div>
 <div class="q" id="q"></div>
 <form id="form">
   <input id="ans" type="number" inputmode="numeric" autocomplete="off" aria-label="Your answer">
 </form>
-<div class="done" id="done" hidden></div>
+<div class="done" id="done" hidden>
+  <div id="doneText"></div>
+  <button id="doneButton"></button>
+</div>
 <div class="fb" id="fb" role="status"></div>
 
 <div class="account">
   <span class="error" id="saveError" role="alert" hidden>Not saved</span>
-  <button id="switchMode">Flashcards</button>
   <button id="openProgress">Progress</button>
   <button id="signOut">Sign out</button>
 </div>
@@ -90,11 +93,12 @@ const WAIT_DAYS = [1, 3, 7, 14, 30, 60, 120, 240, 365]; // wait after each step;
 const RETRY_WAIT = 5 * MINUTE;
 const FAST_MS = 3000;
 const NEW_PER_DAY = 10;
+const DAILY_GOAL = 50;
 
 const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 const $ = id => document.getElementById(id);
-let current, correct = 0, total = 0, streak = 0, locked = false, user = null;
-let mode = 'practice', cards = [], startedAt = 0;
+let current, locked = false, user = null;
+let cards = [], dayTotals = new Map(), today = null, extra = false, startedAt = 0;
 
 function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -175,21 +179,52 @@ function startTimer() {
   startedAt = performance.now();
 }
 
+function localDay(date = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function dayBefore(day) {
+  const [y, m, d] = day.split('-').map(Number);
+  return localDay(new Date(y, m - 1, d - 1));
+}
+
+const goalReached = day => (dayTotals.get(day) ?? 0) >= DAILY_GOAL;
+
+// Days in a row that reached the goal, ending on the given day
+function streakEnding(day) {
+  let count = 0;
+  for (; goalReached(day); day = dayBefore(day)) count++;
+  return count;
+}
+
+const currentStreak = () => streakEnding(goalReached(today) ? today : dayBefore(today));
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+function renderScore() {
+  $('score').textContent = `${dayTotals.get(today) ?? 0} / ${DAILY_GOAL} today · ${plural(currentStreak(), 'day')} in a row`;
+}
+
 function render(q) {
-  $('q').hidden = $('form').hidden = !q;
-  $('done').hidden = !!q;
+  $('done').hidden = true;
+  $('q').hidden = $('form').hidden = false;
+  $('q').textContent = `${q.a} ${q.op} ${q.b}`;
   $('fb').textContent = '';
   $('ans').value = '';
-  locked = false;
-  if (!q) return;
-  $('q').textContent = `${q.a} ${q.op} ${q.b}`;
   $('ans').focus();
+  locked = false;
   startTimer();
 }
 
-function renderLeft(now) {
-  const { due, newCount, retry } = cardsLeft(now);
-  $('left').textContent = mode === 'flashcards' ? ` · ${due.length + newCount + retry.length} left` : '';
+function showMessage(text, buttonText, onClick) {
+  $('q').hidden = $('form').hidden = true;
+  $('fb').textContent = '';
+  $('done').hidden = false;
+  $('doneText').textContent = text;
+  $('doneButton').hidden = !buttonText;
+  $('doneButton').textContent = buttonText;
+  $('doneButton').onclick = onClick;
+  $('doneButton').focus();
 }
 
 function check(value) {
@@ -198,51 +233,57 @@ function check(value) {
   const ms = Math.round(performance.now() - startedAt);
   const c = current;
   const right = Number(value) === c.answer;
-  total++;
-  if (right) { correct++; streak++; } else { streak = 0; }
-  $('score').textContent = `${correct} / ${total}`;
-  $('streak').textContent = streak;
+  dayTotals.set(today, (dayTotals.get(today) ?? 0) + 1);
+  renderScore();
   const saves = [saveAnswer(c, Number(value), right, ms)];
   let text = right ? `Correct · ${(ms / 1000).toFixed(1)} s` : `${c.a} ${c.op} ${c.b} = ${c.answer}`;
-  if (mode === 'flashcards') {
+  if (cards.includes(c)) {
     text += ` · again in ${waitText(reviewCard(c, right, ms))}`;
     saves.push(saveCard(c));
   }
   showSaveResult(saves);
   $('fb').style.color = right ? 'var(--yes)' : 'var(--no)';
   $('fb').textContent = text;
-  setTimeout(() => { if (current === c) next(); }, !right ? 2000 : mode === 'flashcards' ? 1200 : 700);
+  setTimeout(() => { if (user && current === c) next(); }, right ? 1000 : 2000);
+}
+
+// Spreads the cards for today evenly over the questions left in the daily goal
+function pickQuestion() {
+  const now = Date.now();
+  const { due, newCount, retry } = cardsLeft(now);
+  const questionsLeft = DAILY_GOAL - (dayTotals.get(today) ?? 0);
+  const cardCount = due.length + newCount + retry.length;
+  const useCard = questionsLeft <= 0 || Math.random() < cardCount / questionsLeft;
+  return (useCard && pickCard(now)) || makeQuestion();
 }
 
 function next() {
-  if (mode === 'practice') {
-    current = makeQuestion();
-  } else {
-    const now = Date.now();
-    current = pickCard(now);
-    if (!current) $('done').textContent = `Done for now. Next card in ${waitText(Math.min(...cards.map(c => c.due ?? Infinity)) - now)}.`;
+  if (today !== localDay()) return startDay();
+  if (goalReached(today) && !extra) {
+    showMessage(`${DAILY_GOAL} done today. ${plural(currentStreak(), 'day')} in a row.`, 'Keep going', () => { extra = true; next(); });
+    return;
   }
-  renderLeft(Date.now());
+  current = pickQuestion();
   render(current);
 }
 
-async function switchMode() {
-  $('switchMode').disabled = true;
+async function startDay() {
+  showMessage('Loading…', '', null);
   try {
-    if (mode === 'practice') await loadCards();
-    mode = mode === 'practice' ? 'flashcards' : 'practice';
-    $('switchMode').textContent = mode === 'practice' ? 'Flashcards' : 'Practice';
+    const [rows] = await Promise.all([loadProgress(), loadCards()]);
+    dayTotals = new Map();
+    rows.forEach(row => dayTotals.set(row.day, (dayTotals.get(row.day) ?? 0) + row.total));
+    today = localDay();
+    extra = false;
+    renderScore();
     next();
   } catch (error) {
-    $('fb').style.color = 'var(--no)';
-    $('fb').textContent = `Could not load flashcards: ${error.message}`;
-  } finally {
-    $('switchMode').disabled = false;
+    showMessage(`Could not load your progress: ${error.message}`, 'Try again', startDay);
   }
 }
 
 async function saveAnswer(q, given, isCorrect, ms) {
-  const { error } = await db.from('answers').insert({ op: q.op, a: q.a, b: q.b, given, is_correct: isCorrect, ms });
+  const { error } = await db.from('answers').insert({ op: q.op, a: q.a, b: q.b, given, is_correct: isCorrect, ms, day: today });
   if (error) throw error;
 }
 
@@ -286,8 +327,21 @@ async function submitLogin() {
   }
 }
 
+// The API returns at most 1000 rows at a time
 async function loadProgress() {
-  const { data, error } = await db.from('progress').select('day, op, total, correct, timed, ms_total').order('day', { ascending: false });
+  const rows = [];
+  for (;;) {
+    const { data, error } = await db.from('progress').select('day, op, total, correct, timed, ms_total')
+      .order('day', { ascending: false }).order('op').range(rows.length, rows.length + 999);
+    if (error) throw error;
+    rows.push(...data);
+    if (data.length < 1000) return rows;
+  }
+}
+
+async function loadMistakes() {
+  const { data, error } = await db.from('mistakes').select('op, a, b, total, wrong')
+    .order('wrong', { ascending: false }).order('total').limit(5);
   if (error) throw error;
   return data;
 }
@@ -298,7 +352,7 @@ function sum(rows) {
   const timed = rows.reduce((n, r) => n + r.timed, 0);
   const ms = rows.reduce((n, r) => n + r.ms_total, 0);
   const speed = timed ? `${(ms / timed / 1000).toFixed(1)} s` : '–';
-  return { total, right, speed, percent: total ? `${Math.round(right / total * 100)}%` : '–' };
+  return { total, right, ms, speed, percent: total ? `${Math.round(right / total * 100)}%` : '–' };
 }
 
 function progressTable(entries) {
@@ -306,19 +360,37 @@ function progressTable(entries) {
     `<tr><th scope="row">${name}</th><td>${s.right} / ${s.total}</td><td>${s.percent}</td><td>${s.speed}</td></tr>`).join('')}</table>`;
 }
 
-function renderProgress(rows) {
+function factsTable(facts) {
+  return `<table>${facts.map(([name, value]) => `<tr><th scope="row">${name}</th><td>${value}</td></tr>`).join('')}</table>`;
+}
+
+function renderProgress(rows, mistakes) {
   if (!rows.length) return 'No saved answers yet.';
   const days = [...new Set(rows.map(r => r.day))];
-  return progressTable([['All', sum(rows)], ...OPS.map(op => [op, sum(rows.filter(r => r.op === op))])])
-    + `<h3>Days practiced: ${days.length} (latest 7 shown)</h3>`
-    + progressTable(days.slice(0, 7).map(day => [day, sum(rows.filter(r => r.day === day))]));
+  const all = sum(rows);
+  const seen = cards.filter(c => c.due !== null);
+  return factsTable([
+      ['Today', `${dayTotals.get(today) ?? 0} / ${DAILY_GOAL}`],
+      ['Days in a row', currentStreak()],
+      ['Best days in a row', Math.max(...days.map(streakEnding))],
+      ['Days practiced', days.length],
+      ['Time practiced', `${Math.round(all.ms / MINUTE)} min`],
+      ['Cards started', `${seen.length} / ${cards.length}`],
+      ['Cards known for a month', seen.filter(c => WAIT_DAYS[c.step - 1] >= 30 || c.step > WAIT_DAYS.length).length],
+    ])
+    + '<h3>Right answers and average speed</h3>'
+    + progressTable([['All', all], ...OPS.map(op => [op, sum(rows.filter(r => r.op === op))])])
+    + '<h3>Last 7 days practiced</h3>'
+    + progressTable(days.slice(0, 7).map(day => [day, sum(rows.filter(r => r.day === day))]))
+    + (mistakes.length ? '<h3>Most missed</h3>'
+      + factsTable(mistakes.map(m => [`${m.a} ${m.op} ${m.b}`, `missed ${m.wrong} of ${m.total}`])) : '');
 }
 
 async function openProgress() {
   $('progressBody').textContent = 'Loading…';
   $('progressDialog').showModal();
   try {
-    $('progressBody').innerHTML = renderProgress(await loadProgress());
+    $('progressBody').innerHTML = renderProgress(...await Promise.all([loadProgress(), loadMistakes()]));
   } catch (error) {
     $('progressBody').textContent = `Could not load progress: ${error.message}`;
   }
@@ -329,11 +401,7 @@ function setUser(newUser) {
   user = newUser;
   $('practice').hidden = !user;
   $('loginForm').hidden = !!user;
-  if (justSignedIn) {
-    mode = 'practice';
-    $('switchMode').textContent = 'Flashcards';
-    next();
-  }
+  if (justSignedIn) startDay();
 }
 
 $('form').onsubmit = e => { e.preventDefault(); check($('ans').value); };
@@ -343,7 +411,6 @@ $('closeProgress').onclick = () => $('progressDialog').close();
 $('signOut').onclick = signOut;
 $('progressDialog').onclose = () => { $('ans').focus(); startTimer(); };
 document.addEventListener('visibilitychange', () => { if (!document.hidden) startTimer(); });
-$('switchMode').onclick = switchMode;
 db.auth.onAuthStateChange((event, session) => setUser(session?.user ?? null));
 </script>
 </body>
